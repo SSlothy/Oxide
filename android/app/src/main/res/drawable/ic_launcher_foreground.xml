@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Thick pure white uniform-weight circular ring split diagonally along -45° / 135° (10° gap) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="butt"
+        android:pathData="M72.00,38.89 A23.5,23.5 0 0,1 38.89,72.00" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="butt"
+        android:pathData="M36.00,69.11 A23.5,23.5 0 0,1 69.11,36.00" />
+</vector>

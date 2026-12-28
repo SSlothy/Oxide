@@ -1,0 +1,40 @@
+[package]
+name = "oxide_app"
+version = "1.0.0"
+edition = "2021"
+description = "Oxide — Battery Telemetry Dashboard & Transparent UAD Debloater (Rust UI + Core)"
+
+[lib]
+name = "oxide_app"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "oxide-desktop"
+path = "src/main.rs"
+
+[dependencies]
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "android-game-activity"] }
+winit = { version = "0.30", features = ["android-game-activity"] }
+android_logger = "0.15"
+jni = "0.21"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+egui_glow = { path = "vendor/egui_glow" }
+winit = { path = "vendor/winit" }
+android-activity = { path = "vendor/android-activity" }
+eframe = { path = "vendor/eframe" }
