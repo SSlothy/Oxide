@@ -7,7 +7,8 @@ A near-complete Rust rewrite of **Oxide** (`com.oxide.debloater`) using **`efram
 - **Strictly offline:** Zero `INTERNET` or `ACCESS_NETWORK_STATE` permissions in `AndroidManifest.xml`.
 - Your original Kotlin + Jetpack Compose project remains untouched in `../debloater`.
 
-> **Warning:** Samsung and Honor phones sometimes report inaccurate battery health or charge cycle counts from firmware.
+> [!CAUTION]
+> **Samsung and Honor phones sometimes report inaccurate battery health or charge cycle counts from firmware.**
 
 ## Project Layout
 
