@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.util.LruCache
@@ -49,7 +50,12 @@ import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -83,6 +89,14 @@ class OxideActivity : GameActivity() {
     private val pendingTextInput = java.util.concurrent.atomic.AtomicReference<String>("")
     private val pendingPresetImport = java.util.concurrent.atomic.AtomicReference<String>("")
     private val pendingPresetStatus = java.util.concurrent.atomic.AtomicReference<String>("")
+    private val pendingApkInstallStatus = java.util.concurrent.atomic.AtomicReference<String>("")
+    private val apkInstallInProgress = AtomicBoolean(false)
+    @Volatile
+    private var pendingApkReinstall: Boolean = true
+    @Volatile
+    private var pendingApkDowngrade: Boolean = false
+    @Volatile
+    private var pendingApkTest: Boolean = false
     private var pendingExportJson: String = ""
     private var activeInputDialog: AlertDialog? = null
     private val appIconCache = LruCache<String, ByteArray>(64)
@@ -111,6 +125,7 @@ class OxideActivity : GameActivity() {
 
     private val REQ_EXPORT_PRESETS = 3001
     private val REQ_IMPORT_PRESETS = 3002
+    private val REQ_PICK_APK = 3003
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Log.i(
@@ -542,9 +557,139 @@ class OxideActivity : GameActivity() {
     @Suppress("unused")
     fun pollPresetStatus(): String = pendingPresetStatus.getAndSet("")
 
+    @Suppress("unused")
+    fun startApkInstall(reinstall: Boolean, allowDowngrade: Boolean, allowTest: Boolean) {
+        if (!hasShizukuPermission()) {
+            emitApkInstallStatus(
+                isInstalling = false,
+                state = "error",
+                progress = 0f,
+                message = "Shizuku API missing. Grant Shizuku permission before installing APKs.",
+                output = "Shizuku binder not active or permission denied.",
+                files = emptyList(),
+                elapsedMs = 0L
+            )
+            return
+        }
+        if (apkInstallInProgress.get()) {
+            emitApkInstallStatus(
+                isInstalling = true,
+                state = "installing",
+                progress = 0.1f,
+                message = "Another APK installation is already in progress.",
+                output = "",
+                files = emptyList(),
+                elapsedMs = 0L
+            )
+            return
+        }
+        pendingApkReinstall = reinstall
+        pendingApkDowngrade = allowDowngrade
+        pendingApkTest = allowTest
+        runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    putExtra(
+                        Intent.EXTRA_MIME_TYPES,
+                        arrayOf(
+                            "application/vnd.android.package-archive",
+                            "application/octet-stream",
+                            "*/*"
+                        )
+                    )
+                }
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "picking",
+                    progress = 0f,
+                    message = "Select an APK or multiple split APKs...",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = 0L
+                )
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQ_PICK_APK)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Could not launch APK picker", e)
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "error",
+                    progress = 0f,
+                    message = "Could not open file picker: ${e.localizedMessage ?: "error"}",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = 0L
+                )
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun pollApkInstallStatus(): String = pendingApkInstallStatus.getAndSet("")
+
     @Deprecated("Using standard GameActivity result callback for SAF import/export")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_APK) {
+            if (resultCode != RESULT_OK || data == null) {
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "idle",
+                    progress = 0f,
+                    message = "",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = 0L
+                )
+                return
+            }
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            if (uris.isEmpty()) {
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "error",
+                    progress = 0f,
+                    message = "No APK file selected.",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = 0L
+                )
+                return
+            }
+            val reinstall = pendingApkReinstall
+            val allowDowngrade = pendingApkDowngrade
+            val allowTest = pendingApkTest
+            if (!apkInstallInProgress.compareAndSet(false, true)) {
+                emitApkInstallStatus(
+                    isInstalling = true,
+                    state = "installing",
+                    progress = 0.1f,
+                    message = "An APK installation is already running.",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = 0L
+                )
+                return
+            }
+            Thread({
+                installApksViaShizuku(uris, reinstall, allowDowngrade, allowTest)
+            }, "oxide-apk-installer").apply {
+                isDaemon = true
+                start()
+            }
+            return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
@@ -571,6 +716,422 @@ class OxideActivity : GameActivity() {
                     pendingPresetStatus.set("Import failed: ${e.localizedMessage ?: "error"}")
                 }
             }
+        }
+    }
+
+    private fun hasShizukuPermission(): Boolean {
+        return try {
+            Shizuku.pingBinder() &&
+                !Shizuku.isPreV11() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (e: Throwable) {
+            Log.w(TAG, "hasShizukuPermission check failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun emitApkInstallStatus(
+        isInstalling: Boolean,
+        state: String,
+        progress: Float,
+        message: String,
+        output: String,
+        files: List<String>,
+        elapsedMs: Long
+    ) {
+        val arr = JSONArray()
+        for (f in files) arr.put(f)
+        val payload = JSONObject().apply {
+            put("is_installing", isInstalling)
+            put("state", state)
+            put("progress", progress.coerceIn(0f, 1f).toDouble())
+            put("message", message)
+            put("output", output)
+            put("files", arr)
+            put("elapsed_ms", elapsedMs.coerceAtLeast(0L))
+        }.toString()
+        pendingApkInstallStatus.set(payload)
+    }
+
+    private fun invokeShizukuProcess(args: Array<String>): Process {
+        val newProcessMethod = Shizuku::class.java.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        )
+        newProcessMethod.isAccessible = true
+        return newProcessMethod.invoke(null, args, null, null) as Process
+    }
+
+    private fun drainStreamText(stream: InputStream): String {
+        return BufferedReader(InputStreamReader(stream)).use { it.readText() }.trim()
+    }
+
+    private fun runShizukuCommand(args: Array<String>): Pair<Int, String> {
+        val process = invokeShizukuProcess(args)
+        var stdout = ""
+        var stderr = ""
+        val outThread = Thread({
+            try {
+                stdout = drainStreamText(process.inputStream)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Shizuku stdout reader stopped: ${e.message}")
+            }
+        }, "oxide-apk-out").apply { isDaemon = true; start() }
+        val errThread = Thread({
+            try {
+                stderr = drainStreamText(process.errorStream)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Shizuku stderr reader stopped: ${e.message}")
+            }
+        }, "oxide-apk-err").apply { isDaemon = true; start() }
+        val exitCode = process.waitFor()
+        outThread.join(5000L)
+        errThread.join(5000L)
+        if (outThread.isAlive || errThread.isAlive) {
+            process.destroy()
+        }
+        val combined = buildString {
+            if (stdout.isNotEmpty()) append(stdout)
+            if (stderr.isNotEmpty()) {
+                if (isNotEmpty()) append("\n")
+                append(stderr)
+            }
+        }
+        return exitCode to combined
+    }
+
+    private fun queryUriMeta(uri: Uri): Pair<String, Long> {
+        var displayName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "app.apk" } ?: "app.apk"
+        var size = -1L
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        val n = cursor.getString(nameIdx)
+                        if (!n.isNullOrBlank()) displayName = n
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "queryUriMeta failed for $uri: ${e.message}")
+        }
+        return displayName to size
+    }
+
+    private fun hasZipMagic(stream: InputStream): Boolean {
+        val header = ByteArray(2)
+        var readTotal = 0
+        while (readTotal < 2) {
+            val n = stream.read(header, readTotal, 2 - readTotal)
+            if (n <= 0) break
+            readTotal += n
+        }
+        return readTotal == 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+    }
+
+    private fun abandonShizukuSession(sessionId: String) {
+        try {
+            val (code, out) = runShizukuCommand(arrayOf("pm", "install-abandon", sessionId))
+            Log.i(TAG, "Abandoned install session $sessionId code=$code out=$out")
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to abandon install session $sessionId: ${e.message}")
+        }
+    }
+
+    private data class PreparedApk(
+        val displayName: String,
+        val uri: Uri,
+        val stagedFile: File?,
+        val sizeBytes: Long
+    )
+
+    private fun installApksViaShizuku(
+        uris: List<Uri>,
+        reinstall: Boolean,
+        allowDowngrade: Boolean,
+        allowTest: Boolean
+    ) {
+        val startMs = System.currentTimeMillis()
+        val stageDir = File(cacheDir, "oxide_apk_stage")
+        val displayNames = mutableListOf<String>()
+        var sessionId: String? = null
+        try {
+            if (!hasShizukuPermission()) {
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "error",
+                    progress = 0f,
+                    message = "Shizuku API missing or permission revoked.",
+                    output = "",
+                    files = emptyList(),
+                    elapsedMs = System.currentTimeMillis() - startMs
+                )
+                return
+            }
+
+            emitApkInstallStatus(
+                isInstalling = true,
+                state = "installing",
+                progress = 0.05f,
+                message = "Validating ${uris.size} APK file(s)...",
+                output = "",
+                files = emptyList(),
+                elapsedMs = System.currentTimeMillis() - startMs
+            )
+
+            val prepared = mutableListOf<PreparedApk>()
+            var totalSize = 0L
+            for ((idx, uri) in uris.withIndex()) {
+                val (name, queriedSize) = queryUriMeta(uri)
+                displayNames.add(name)
+                if (queriedSize > 0L) {
+                    val validZip = contentResolver.openInputStream(uri)?.use { hasZipMagic(it) } ?: false
+                    if (!validZip) {
+                        throw IllegalArgumentException("'$name' is not a valid APK archive (missing PK header).")
+                    }
+                    prepared.add(PreparedApk(name, uri, null, queriedSize))
+                    totalSize += queriedSize
+                } else {
+                    if (!stageDir.exists() && !stageDir.mkdirs()) {
+                        throw IllegalStateException("Could not create temporary staging directory.")
+                    }
+                    val tmpFile = File(stageDir, "stage_$idx.apk")
+                    var copied = 0L
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                copied += read
+                            }
+                            output.flush()
+                        }
+                    } ?: throw IllegalStateException("Could not open '$name' for reading.")
+                    if (copied <= 0L) {
+                        throw IllegalArgumentException("'$name' is empty.")
+                    }
+                    val validZip = FileInputStream(tmpFile).use { hasZipMagic(it) }
+                    if (!validZip) {
+                        throw IllegalArgumentException("'$name' is not a valid APK archive (missing PK header).")
+                    }
+                    prepared.add(PreparedApk(name, uri, tmpFile, copied))
+                    totalSize += copied
+                }
+            }
+
+            if (totalSize <= 0L) {
+                throw IllegalArgumentException("Total APK size is 0 bytes.")
+            }
+
+            emitApkInstallStatus(
+                isInstalling = true,
+                state = "installing",
+                progress = 0.12f,
+                message = "Creating package installer session...",
+                output = "",
+                files = displayNames,
+                elapsedMs = System.currentTimeMillis() - startMs
+            )
+
+            val createArgs = mutableListOf("pm", "install-create")
+            if (reinstall) createArgs.add("-r")
+            if (allowDowngrade) createArgs.add("-d")
+            if (allowTest) createArgs.add("-t")
+            createArgs.add("-S")
+            createArgs.add(totalSize.toString())
+
+            val (createCode, createOut) = runShizukuCommand(createArgs.toTypedArray())
+            val sidMatch = Regex("\\[(\\d+)\\]").find(createOut)
+            if (createCode != 0 || sidMatch == null) {
+                throw IllegalStateException(
+                    "pm install-create failed (exit $createCode): ${createOut.ifBlank { "no output" }}"
+                )
+            }
+            val sid = sidMatch.groupValues[1]
+            sessionId = sid
+
+            var totalWritten = 0L
+            var lastEmitMs = 0L
+            val buf = ByteArray(64 * 1024)
+            for ((idx, item) in prepared.withIndex()) {
+                val splitName = "apk_$idx.apk"
+                val writeArgs = arrayOf(
+                    "pm", "install-write",
+                    "-S", item.sizeBytes.toString(),
+                    sid,
+                    splitName,
+                    "-"
+                )
+                val process = invokeShizukuProcess(writeArgs)
+                var stdout = ""
+                var stderr = ""
+                val outThread = Thread({
+                    try {
+                        stdout = drainStreamText(process.inputStream)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "install-write stdout reader stopped: ${e.message}")
+                    }
+                }, "oxide-apk-wout").apply { isDaemon = true; start() }
+                val errThread = Thread({
+                    try {
+                        stderr = drainStreamText(process.errorStream)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "install-write stderr reader stopped: ${e.message}")
+                    }
+                }, "oxide-apk-werr").apply { isDaemon = true; start() }
+
+                var fileWritten = 0L
+                val streamError: Throwable? = try {
+                    val inputStream = if (item.stagedFile != null) {
+                        FileInputStream(item.stagedFile)
+                    } else {
+                        contentResolver.openInputStream(item.uri)
+                    } ?: throw IllegalStateException("Could not open '${item.displayName}' for streaming.")
+                    inputStream.use { input ->
+                        process.outputStream.use { out ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                fileWritten += read
+                                totalWritten += read
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastEmitMs >= 140L || fileWritten == item.sizeBytes) {
+                                    lastEmitMs = nowMs
+                                    val frac = (totalWritten.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f)
+                                    val progress = 0.15f + frac * 0.73f
+                                    val doneMb = String.format(Locale.US, "%.1f", totalWritten / 1_048_576.0)
+                                    val totalMb = String.format(Locale.US, "%.1f", totalSize / 1_048_576.0)
+                                    emitApkInstallStatus(
+                                        isInstalling = true,
+                                        state = "installing",
+                                        progress = progress,
+                                        message = "Streaming ${idx + 1}/${prepared.size}: ${item.displayName} ($doneMb / $totalMb MB)",
+                                        output = "",
+                                        files = displayNames,
+                                        elapsedMs = nowMs - startMs
+                                    )
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                    null
+                } catch (t: Throwable) {
+                    t
+                }
+
+                val writeCode = process.waitFor()
+                outThread.join(5000L)
+                errThread.join(5000L)
+                if (outThread.isAlive || errThread.isAlive) {
+                    process.destroy()
+                }
+
+                val writeOut = buildString {
+                    if (stdout.isNotEmpty()) append(stdout)
+                    if (stderr.isNotEmpty()) {
+                        if (isNotEmpty()) append("\n")
+                        append(stderr)
+                    }
+                }
+                if (streamError != null) {
+                    throw IllegalStateException(
+                        "Failed streaming '${item.displayName}': ${streamError.localizedMessage ?: streamError.javaClass.simpleName}. $writeOut".trim(),
+                        streamError
+                    )
+                }
+                if (fileWritten != item.sizeBytes) {
+                    throw IllegalStateException(
+                        "Size mismatch for '${item.displayName}': expected ${item.sizeBytes} bytes, streamed $fileWritten bytes."
+                    )
+                }
+                if (writeCode != 0 || writeOut.contains("Failure", ignoreCase = true)) {
+                    throw IllegalStateException(
+                        "pm install-write failed for '${item.displayName}' (exit $writeCode): ${writeOut.ifBlank { "no output" }}"
+                    )
+                }
+            }
+
+            emitApkInstallStatus(
+                isInstalling = true,
+                state = "installing",
+                progress = 0.92f,
+                message = "Committing session [$sid]...",
+                output = "",
+                files = displayNames,
+                elapsedMs = System.currentTimeMillis() - startMs
+            )
+
+            val (commitCode, commitOut) = runShizukuCommand(arrayOf("pm", "install-commit", sid))
+            val elapsed = System.currentTimeMillis() - startMs
+            val ok = commitCode == 0 &&
+                !commitOut.contains("Failure", ignoreCase = true) &&
+                !commitOut.contains("Error", ignoreCase = true)
+            if (ok) {
+                sessionId = null
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "success",
+                    progress = 1f,
+                    message = if (prepared.size == 1) {
+                        "Installed ${displayNames.first()} via Shizuku."
+                    } else {
+                        "Installed ${prepared.size} split APK files via Shizuku."
+                    },
+                    output = commitOut.ifBlank { "Success" },
+                    files = displayNames,
+                    elapsedMs = elapsed
+                )
+            } else {
+                abandonShizukuSession(sid)
+                sessionId = null
+                emitApkInstallStatus(
+                    isInstalling = false,
+                    state = "error",
+                    progress = 0f,
+                    message = "Install failed (exit $commitCode).",
+                    output = commitOut.ifBlank { "No output from pm install-commit." },
+                    files = displayNames,
+                    elapsedMs = elapsed
+                )
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "APK install via Shizuku failed", e)
+            sessionId?.let { abandonShizukuSession(it) }
+            emitApkInstallStatus(
+                isInstalling = false,
+                state = "error",
+                progress = 0f,
+                message = e.localizedMessage ?: "APK installation failed.",
+                output = "${e.javaClass.simpleName}: ${e.localizedMessage ?: ""}".trim(),
+                files = displayNames,
+                elapsedMs = System.currentTimeMillis() - startMs
+            )
+        } finally {
+            try {
+                if (stageDir.exists()) {
+                    stageDir.deleteRecursively()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to clean APK staging directory: ${e.message}")
+            }
+            apkInstallInProgress.set(false)
         }
     }
 

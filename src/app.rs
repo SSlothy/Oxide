@@ -14,9 +14,9 @@ use crate::bridge::PlatformBridge;
 use crate::catalog::{merge_packages, offline_audit_message, restore_command, uninstall_command};
 use crate::engine::{derive_telemetry_state, format_now_hms};
 use crate::models::{
-    AppSettingsState, BatteryMonitorSnapshot, BatteryTelemetryState, DebloatPreset,
-    DevicePackageRecord, OxideTab, PersistedState, SafeInsets, ShizukuConnectionState,
-    TransparentCommandLog, UadAppItem, UadFilterCategory,
+    ApkInstallStatus, AppSettingsState, BatteryMonitorSnapshot, BatteryTelemetryState,
+    DebloatPreset, DevicePackageRecord, OxideTab, PersistedState, SafeInsets,
+    ShizukuConnectionState, TransparentCommandLog, UadAppItem, UadFilterCategory,
 };
 use crate::storage::{load_state, save_state};
 use crate::theme::{
@@ -25,8 +25,11 @@ use crate::theme::{
 };
 use crate::ui::components::{action_button, floating_bottom_bar, inner_bubble};
 use crate::ui::debloater_screen::{BatchSelectUiState, DebloaterAction, PresetUiState};
+use crate::ui::installer_screen::{InstallerAction, InstallerUiState};
 use crate::ui::monitor_screen::MonitorAction;
-use crate::ui::{battery_screen, debloater_screen, monitor_screen, settings_screen};
+use crate::ui::{
+    battery_screen, debloater_screen, installer_screen, monitor_screen, settings_screen,
+};
 
 pub struct OxideApp {
     bridge: Arc<dyn PlatformBridge>,
@@ -65,6 +68,12 @@ pub struct OxideApp {
     batch_selected_pkgs: HashSet<String>,
     show_batch_debloat_confirm: bool,
 
+    // Shizuku-gated APK / Split-APK installer state
+    apk_opt_reinstall: bool,
+    apk_opt_downgrade: bool,
+    apk_opt_test: bool,
+    apk_install_status: ApkInstallStatus,
+
     // Debloat presets state (persisted in oxide_state.json)
     presets: Vec<DebloatPreset>,
     next_preset_id: u64,
@@ -91,9 +100,9 @@ pub struct OxideApp {
     last_jni_event_poll: Instant,
 
     // Native-feeling kinetic touch scroller (per tab) so scrolling never gets stuck
-    scroll_offset_y: [f32; 4],
-    scroll_velocity_y: [f32; 4],
-    scroll_max_y: [f32; 4],
+    scroll_offset_y: [f32; 5],
+    scroll_velocity_y: [f32; 5],
+    scroll_max_y: [f32; 5],
     last_pointer_y: Option<f32>,
     drag_active_in_content: bool,
     drag_total_dist: f32,
@@ -233,6 +242,10 @@ impl OxideApp {
             batch_select_mode: false,
             batch_selected_pkgs: HashSet::new(),
             show_batch_debloat_confirm: false,
+            apk_opt_reinstall: true,
+            apk_opt_downgrade: false,
+            apk_opt_test: false,
+            apk_install_status: ApkInstallStatus::default(),
             presets,
             next_preset_id,
             presets_expanded: false,
@@ -254,9 +267,9 @@ impl OxideApp {
             last_telemetry_poll: now,
             last_health_poll: now,
             last_jni_event_poll: now,
-            scroll_offset_y: [0.0; 4],
-            scroll_velocity_y: [0.0; 4],
-            scroll_max_y: [1000.0; 4],
+            scroll_offset_y: [0.0; 5],
+            scroll_velocity_y: [0.0; 5],
+            scroll_max_y: [1000.0; 5],
             last_pointer_y: None,
             drag_active_in_content: false,
             drag_total_dist: 0.0,
@@ -876,6 +889,50 @@ impl OxideApp {
         }
     }
 
+    fn handle_installer_action(&mut self, act: InstallerAction) {
+        match act {
+            InstallerAction::OpenShizukuDialog => {
+                self.shizuku = self.bridge.get_shizuku_state();
+                self.show_shizuku_dialog = true;
+            }
+            InstallerAction::ToggleApkReinstall => {
+                self.apk_opt_reinstall = !self.apk_opt_reinstall;
+            }
+            InstallerAction::ToggleApkDowngrade => {
+                self.apk_opt_downgrade = !self.apk_opt_downgrade;
+            }
+            InstallerAction::ToggleApkTest => {
+                self.apk_opt_test = !self.apk_opt_test;
+            }
+            InstallerAction::PickAndInstallApk => {
+                if self.shizuku.status != crate::models::ShizukuStatus::Granted {
+                    self.status_banner = Some("Shizuku API missing".to_string());
+                    return;
+                }
+                if self.apk_install_status.is_installing {
+                    return;
+                }
+                self.bridge.start_apk_install(
+                    self.apk_opt_reinstall,
+                    self.apk_opt_downgrade,
+                    self.apk_opt_test,
+                );
+                self.apk_install_status = ApkInstallStatus {
+                    is_installing: false,
+                    state: "picking".to_string(),
+                    progress: 0.0,
+                    message: "Opening file picker for APK / split APKs...".to_string(),
+                    output: String::new(),
+                    files: Vec::new(),
+                    elapsed_ms: 0,
+                };
+            }
+            InstallerAction::ToggleConsole => {
+                self.console_expanded = !self.console_expanded;
+            }
+        }
+    }
+
     fn import_presets_from_json(&mut self, raw_json: &str) {
         #[derive(serde::Deserialize)]
         struct Envelope {
@@ -1474,6 +1531,53 @@ impl eframe::App for OxideApp {
                 self.status_banner = Some(io_status);
                 received_text_update = true;
             }
+            if let Some(apk_status) = self.bridge.poll_apk_install_status() {
+                let terminal = apk_status.state == "success" || apk_status.state == "error";
+                if terminal {
+                    let is_ok = apk_status.state == "success";
+                    let mut flags = Vec::new();
+                    if self.apk_opt_reinstall {
+                        flags.push("-r");
+                    }
+                    if self.apk_opt_downgrade {
+                        flags.push("-d");
+                    }
+                    if self.apk_opt_test {
+                        flags.push("-t");
+                    }
+                    let flag_str = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", flags.join(" "))
+                    };
+                    let pkg_label = if apk_status.files.is_empty() {
+                        "apk".to_string()
+                    } else {
+                        apk_status.files.join(", ")
+                    };
+                    let cmd = format!(
+                        "pm install-create{flag_str} && pm install-write ({} file(s)) && pm install-commit",
+                        apk_status.files.len()
+                    );
+                    let log_out = if apk_status.output.is_empty() {
+                        apk_status.message.clone()
+                    } else {
+                        apk_status.output.clone()
+                    };
+                    self.append_log(
+                        cmd,
+                        pkg_label,
+                        "APK_INSTALL",
+                        log_out,
+                        is_ok,
+                        self.shizuku.mode_badge_label.clone(),
+                        apk_status.elapsed_ms,
+                    );
+                    self.status_banner = Some(apk_status.message.clone());
+                }
+                self.apk_install_status = apk_status;
+                received_text_update = true;
+            }
         }
 
         // Consume completed background package scan without blocking startup or frames
@@ -1706,6 +1810,7 @@ impl eframe::App for OxideApp {
         let palette = self.active_palette;
         let mut next_tab: Option<OxideTab> = None;
         let mut debloater_action: Option<DebloaterAction> = None;
+        let mut installer_action: Option<InstallerAction> = None;
         let mut monitor_action: Option<MonitorAction> = None;
 
         CentralPanel::default()
@@ -1809,6 +1914,24 @@ impl eframe::App for OxideApp {
                                             loading_icons = true;
                                         }
                                     }
+                                    OxideTab::Installer => {
+                                        let installer_ui = InstallerUiState {
+                                            reinstall: self.apk_opt_reinstall,
+                                            allow_downgrade: self.apk_opt_downgrade,
+                                            allow_test: self.apk_opt_test,
+                                            status: &self.apk_install_status,
+                                        };
+                                        installer_action = installer_screen::show(
+                                            ui,
+                                            &palette,
+                                            &layout,
+                                            &self.shizuku,
+                                            &self.command_logs,
+                                            self.console_expanded,
+                                            installer_ui,
+                                            anim_duration_secs,
+                                        );
+                                    }
                                     OxideTab::Settings => {
                                         let changes = settings_screen::show(
                                             ui,
@@ -1874,6 +1997,9 @@ impl eframe::App for OxideApp {
             if let Some(act) = debloater_action {
                 self.handle_debloater_action(act);
             }
+            if let Some(iact) = installer_action {
+                self.handle_installer_action(iact);
+            }
             if let Some(mact) = monitor_action {
                 match mact {
                     MonitorAction::ToggleRunning(enable) => {
@@ -1927,6 +2053,7 @@ impl eframe::App for OxideApp {
         let still_animating = received_text_update
             || loading_icons
             || is_scrolling
+            || self.apk_install_status.is_installing
             || gauge_delta.abs() > 0.002
             || cap_delta.abs() > 0.002
             || pill_delta.abs() > 0.002

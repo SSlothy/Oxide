@@ -5,14 +5,16 @@ pub enum OxideTab {
     Battery,
     Monitor,
     Debloater,
+    Installer,
     Settings,
 }
 
 impl OxideTab {
-    pub const ALL: [OxideTab; 4] = [
+    pub const ALL: [OxideTab; 5] = [
         OxideTab::Battery,
         OxideTab::Monitor,
         OxideTab::Debloater,
+        OxideTab::Installer,
         OxideTab::Settings,
     ];
 
@@ -21,6 +23,7 @@ impl OxideTab {
             OxideTab::Battery => "Battery",
             OxideTab::Monitor => "Monitor",
             OxideTab::Debloater => "Debloater",
+            OxideTab::Installer => "Installer",
             OxideTab::Settings => "Settings",
         }
     }
@@ -30,7 +33,8 @@ impl OxideTab {
             OxideTab::Battery => 0,
             OxideTab::Monitor => 1,
             OxideTab::Debloater => 2,
-            OxideTab::Settings => 3,
+            OxideTab::Installer => 3,
+            OxideTab::Settings => 4,
         }
     }
 
@@ -38,7 +42,8 @@ impl OxideTab {
         match i {
             1 => OxideTab::Monitor,
             2 => OxideTab::Debloater,
-            3 => OxideTab::Settings,
+            3 => OxideTab::Installer,
+            4 => OxideTab::Settings,
             _ => OxideTab::Battery,
         }
     }
@@ -382,6 +387,20 @@ impl BatteryMonitorSnapshot {
             ((self.idle_secs as f32 / self.screen_off_secs as f32) * 100.0).clamp(0.0, 100.0)
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApkInstallStatus {
+    pub is_installing: bool,
+    /// One of: "idle", "picking", "installing", "success", "error"
+    pub state: String,
+    pub progress: f32,
+    pub message: String,
+    pub output: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 #[cfg(not(target_os = "android"))]
 use crate::models::{AppBatteryUsage, DrainSample, ShizukuStatus};
 use crate::models::{
-    BatteryMonitorSnapshot, DevicePackageRecord, NativeTextInputUpdate, RawBatterySnapshot,
-    SafeInsets, ShellExecutionResult, ShizukuConnectionState,
+    ApkInstallStatus, BatteryMonitorSnapshot, DevicePackageRecord, NativeTextInputUpdate,
+    RawBatterySnapshot, SafeInsets, ShellExecutionResult, ShizukuConnectionState,
 };
 
 pub trait PlatformBridge: Send + Sync {
@@ -65,6 +65,10 @@ pub trait PlatformBridge: Send + Sync {
     fn poll_preset_io_status(&self) -> Option<String> {
         None
     }
+    fn start_apk_install(&self, _reinstall: bool, _allow_downgrade: bool, _allow_test: bool);
+    fn poll_apk_install_status(&self) -> Option<ApkInstallStatus> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -74,6 +78,7 @@ pub trait PlatformBridge: Send + Sync {
 #[cfg(not(target_os = "android"))]
 pub struct DesktopMockBridge {
     state_dir: PathBuf,
+    mock_apk_notice_pending: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -82,7 +87,10 @@ impl DesktopMockBridge {
         let dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".oxide-state");
-        Self { state_dir: dir }
+        Self {
+            state_dir: dir,
+            mock_apk_notice_pending: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -234,6 +242,29 @@ impl PlatformBridge for DesktopMockBridge {
 
     fn poll_imported_presets_json(&self) -> Option<String> {
         None
+    }
+
+    fn start_apk_install(&self, _reinstall: bool, _allow_downgrade: bool, _allow_test: bool) {
+        self.mock_apk_notice_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn poll_apk_install_status(&self) -> Option<ApkInstallStatus> {
+        if !self
+            .mock_apk_notice_pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(ApkInstallStatus {
+            is_installing: false,
+            state: "error".to_string(),
+            progress: 0.0,
+            message: "Desktop preview mode: connect an Android device with Shizuku to install APKs.".to_string(),
+            output: "[Simulated Desktop Preview] Shizuku pm install-create/write/commit requires Android.".to_string(),
+            files: Vec::new(),
+            elapsed_ms: 0,
+        })
     }
 }
 
@@ -638,5 +669,25 @@ impl PlatformBridge for AndroidJniBridge {
     fn poll_preset_io_status(&self) -> Option<String> {
         let s = self.call_string_method("pollPresetStatus")?;
         if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn start_apk_install(&self, reinstall: bool, allow_downgrade: bool, allow_test: bool) {
+        self.call_void_method(
+            "startApkInstall",
+            "(ZZZ)V",
+            &[
+                jni::objects::JValue::Bool(if reinstall { 1 } else { 0 }),
+                jni::objects::JValue::Bool(if allow_downgrade { 1 } else { 0 }),
+                jni::objects::JValue::Bool(if allow_test { 1 } else { 0 }),
+            ],
+        );
+    }
+
+    fn poll_apk_install_status(&self) -> Option<ApkInstallStatus> {
+        let json = self.call_string_method("pollApkInstallStatus")?;
+        if json.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<ApkInstallStatus>(&json).ok()
     }
 }

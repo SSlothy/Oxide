@@ -844,7 +844,19 @@ pub fn floating_bottom_bar(
             .shrink(1.0);
             painter.rect_filled(active_rect, pill_cr, palette.active_pill_bg);
 
-            let label_size = (bar_height * 0.218).clamp(11.4, 15.0);
+            // Keep every tab label at one uniform font size that fits comfortably inside its pill
+            // even with 5 tabs on narrow 320-360dp phones.
+            let mut label_size = (bar_height * 0.212).clamp(10.5, 14.2);
+            let max_label_w = (tab_w - 10.0).max(36.0);
+            for tab in OxideTab::ALL {
+                let measured = painter
+                    .layout_no_wrap(tab.label().to_string(), medium_font(label_size), Color32::WHITE)
+                    .size()
+                    .x;
+                if measured > max_label_w {
+                    label_size = (label_size * (max_label_w / measured)).max(9.0);
+                }
+            }
             for (i, tab) in OxideTab::ALL.into_iter().enumerate() {
                 let tab_rect = Rect::from_min_size(
                     Pos2::new(inner.left() + i as f32 * tab_w, inner.top()),
